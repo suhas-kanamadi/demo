@@ -11,21 +11,23 @@ st.title("⚡ LLM Gateway — Interactive Demo")
 st.caption("Semantic Caching (FAISS HNSW) · Token-Bucket Rate Limiting · Upstream Failover")
 
 @st.cache_resource
-def load_cache():
-    model = SentenceTransformer("all-MiniLM-L6-v2")
+def load_model():
+    return SentenceTransformer("all-MiniLM-L6-v2")
+
+model = load_model()
+
+if "store" not in st.session_state:
     dim = model.get_sentence_embedding_dimension()
     index = faiss.IndexHNSWFlat(dim, 32, faiss.METRIC_INNER_PRODUCT)
     index.hnsw.efSearch = 64
-    return model, index
-
-model, index = load_cache()
-
-if "store" not in st.session_state:
+    st.session_state.index = index
     st.session_state.store = {}
     st.session_state.id_counter = 0
     st.session_state.tokens = 5.0
     st.session_state.last_refill = time.time()
     st.session_state.history = []
+
+index = st.session_state.index
 
 def take_token(capacity=5.0, refill_per_sec=0.5):
     now = time.time()
@@ -37,8 +39,13 @@ def take_token(capacity=5.0, refill_per_sec=0.5):
         return True
     return False
 
+def get_groq_api_key():
+    if "GROQ_API_KEY" in st.secrets:
+        return st.secrets["GROQ_API_KEY"]
+    return os.getenv("GROQ_API_KEY")
+
 def call_groq_or_fallback(prompt: str, simulate_429: bool):
-    api_key = os.getenv("GROQ_API_KEY")
+    api_key = get_groq_api_key()
     if simulate_429 or not api_key:
         time.sleep(0.6)  # simulate upstream latency
         return (
@@ -60,9 +67,9 @@ def call_groq_or_fallback(prompt: str, simulate_429: bool):
         )
         if r.status_code == 200:
             return r.json()["choices"][0]["message"]["content"], "groq", False
-    except Exception:
-        pass
-    return f"[Failover Mock] Groq unavailable for: '{prompt}'", "fallback_mock", True
+        return f"[Failover Mock] Groq HTTP {r.status_code}: {r.text[:200]}", "fallback_mock", True
+    except Exception as e:
+        return f"[Failover Mock] Groq error: {e}", "fallback_mock", True
 
 with st.sidebar:
     st.header("Gateway Controls")
