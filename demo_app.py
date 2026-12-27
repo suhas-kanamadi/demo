@@ -44,30 +44,53 @@ def get_groq_api_key():
         return st.secrets["GROQ_API_KEY"]
     return os.getenv("GROQ_API_KEY")
 
+@st.cache_data(ttl=3600)
+def get_available_groq_model(api_key: str):
+    r = httpx.get(
+        "https://api.groq.com/openai/v1/models",
+        headers={"Authorization": f"Bearer {api_key}"},
+        timeout=10.0,
+    )
+    if r.status_code != 200:
+        return None, f"HTTP {r.status_code}: {r.text[:200]}"
+    models = [m["id"] for m in r.json().get("data", [])]
+    # Skip audio/whisper/guard models so we pick a chat model
+    chat_models = [
+        m for m in models
+        if not any(skip in m.lower() for skip in ("whisper", "tts", "guard", "embed"))
+    ]
+    if not chat_models:
+        return None, f"No chat models found in: {models}"
+    return chat_models[0], None
+    
+
 def call_groq_or_fallback(prompt: str, simulate_429: bool):
     api_key = get_groq_api_key()
     if simulate_429 or not api_key:
-        time.sleep(0.6)  # simulate upstream latency
+        time.sleep(0.6)
         return (
             f"[Fallback Provider] Concise answer for: '{prompt}'. "
             "(Add a GROQ_API_KEY secret in Streamlit to use live Groq inference.)",
             "fallback_mock",
             True,
         )
+    model_id, err = get_available_groq_model(api_key)
+    if err:
+        return f"[Failover Mock] Could not list Groq models ({err})", "fallback_mock", True
     try:
         r = httpx.post(
             "https://api.groq.com/openai/v1/chat/completions",
             headers={"Authorization": f"Bearer {api_key}"},
             json={
-                "model": "llama-3.3-70b-versatile",
+                "model": model_id,
                 "messages": [{"role": "user", "content": prompt}],
                 "max_tokens": 120,
             },
             timeout=15.0,
         )
         if r.status_code == 200:
-            return r.json()["choices"][0]["message"]["content"], "groq", False
-        return f"[Failover Mock] Groq HTTP {r.status_code}: {r.text[:200]}", "fallback_mock", True
+            return r.json()["choices"][0]["message"]["content"], f"groq ({model_id})", False
+        return f"[Failover Mock] Groq HTTP {r.status_code} ({model_id}): {r.text[:200]}", "fallback_mock", True
     except Exception as e:
         return f"[Failover Mock] Groq error: {e}", "fallback_mock", True
 
