@@ -1,0 +1,130 @@
+import os
+import time
+import faiss
+import numpy as np
+import httpx
+import streamlit as st
+from sentence_transformers import SentenceTransformer
+
+st.set_page_config(page_title="LLM Gateway Live Demo", page_icon="⚡", layout="wide")
+st.title("⚡ LLM Gateway — Interactive Demo")
+st.caption("Semantic Caching (FAISS HNSW) · Token-Bucket Rate Limiting · Upstream Failover")
+
+@st.cache_resource
+def load_cache():
+    model = SentenceTransformer("all-MiniLM-L6-v2")
+    dim = model.get_sentence_embedding_dimension()
+    index = faiss.IndexHNSWFlat(dim, 32, faiss.METRIC_INNER_PRODUCT)
+    index.hnsw.efSearch = 64
+    return model, index
+
+model, index = load_cache()
+
+if "store" not in st.session_state:
+    st.session_state.store = {}
+    st.session_state.id_counter = 0
+    st.session_state.tokens = 5.0
+    st.session_state.last_refill = time.time()
+    st.session_state.history = []
+
+def take_token(capacity=5.0, refill_per_sec=0.5):
+    now = time.time()
+    elapsed = now - st.session_state.last_refill
+    st.session_state.tokens = min(capacity, st.session_state.tokens + elapsed * refill_per_sec)
+    st.session_state.last_refill = now
+    if st.session_state.tokens >= 1.0:
+        st.session_state.tokens -= 1.0
+        return True
+    return False
+
+def call_groq_or_fallback(prompt: str, simulate_429: bool):
+    api_key = os.getenv("GROQ_API_KEY")
+    if simulate_429 or not api_key:
+        time.sleep(0.6)  # simulate upstream latency
+        return (
+            f"[Fallback Provider] Concise answer for: '{prompt}'. "
+            "(Add a GROQ_API_KEY secret in Streamlit to use live Groq inference.)",
+            "fallback_mock",
+            True,
+        )
+    try:
+        r = httpx.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}"},
+            json={
+                "model": "llama-3.1-8b-instant",
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": 120,
+            },
+            timeout=15.0,
+        )
+        if r.status_code == 200:
+            return r.json()["choices"][0]["message"]["content"], "groq", False
+    except Exception:
+        pass
+    return f"[Failover Mock] Groq unavailable for: '{prompt}'", "fallback_mock", True
+
+with st.sidebar:
+    st.header("Gateway Controls")
+    threshold = st.slider("Cosine Similarity Threshold", 0.50, 0.99, 0.85, 0.01)
+    simulate_429 = st.checkbox("Simulate Primary 429 (Force Failover)", value=False)
+    st.metric("Rate-Limit Bucket", f"{st.session_state.tokens:.1f} / 5 tokens")
+    if st.button("Reset Cache"):
+        index.reset()
+        st.session_state.store = {}
+        st.session_state.id_counter = 0
+        st.session_state.history = []
+        st.rerun()
+
+prompt = st.text_input(
+    "Ask a question (try asking it twice in different words!)",
+    value="What is a Bloom filter in two sentences?",
+)
+
+if st.button("Send Request", type="primary") and prompt.strip():
+    if not take_token():
+        st.error("HTTP 429 Too Many Requests — Token bucket exhausted. Wait 2 seconds and retry.")
+    else:
+        t0 = time.perf_counter()
+        vec = np.asarray(model.encode([prompt], normalize_embeddings=True), dtype=np.float32)
+
+        hit = False
+        best_score = 0.0
+        answer = ""
+        provider = ""
+        failover = False
+
+        if index.ntotal > 0:
+            scores, indices = index.search(vec, k=1)
+            best_score = float(scores[0][0])
+            best_id = int(indices[0][0])
+            if best_id != -1 and best_score >= threshold and best_id in st.session_state.store:
+                answer = st.session_state.store[best_id]["response"]
+                provider = "faiss_cache"
+                hit = True
+
+        if not hit:
+            answer, provider, failover = call_groq_or_fallback(prompt, simulate_429)
+            item_id = st.session_state.id_counter
+            st.session_state.id_counter += 1
+            index.add(vec)
+            st.session_state.store[item_id] = {"prompt": prompt, "response": answer}
+
+        latency_ms = (time.perf_counter() - t0) * 1000
+
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Cache Status", "HIT" if hit else "MISS")
+        c2.metric("Similarity Score", f"{best_score:.3f}")
+        c3.metric("Provider", provider)
+        c4.metric("Latency", f"{latency_ms:.1f} ms")
+
+        st.success(answer) if hit else st.info(answer)
+        st.session_state.history.insert(0, {
+            "Prompt": prompt, "Status": "HIT" if hit else "MISS",
+            "Score": round(best_score, 3), "Provider": provider,
+            "Failover": failover, "Latency (ms)": round(latency_ms, 1),
+        })
+
+if st.session_state.history:
+    st.subheader("Telemetry Log (Recent Requests)")
+    st.dataframe(st.session_state.history, use_container_width=True)
