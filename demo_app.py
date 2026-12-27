@@ -118,7 +118,11 @@ if st.button("Send Request", type="primary") and prompt.strip():
         c3.metric("Provider", provider)
         c4.metric("Latency", f"{latency_ms:.1f} ms")
 
-        st.success(answer) if hit else st.info(answer)
+        if hit:
+            st.success(answer)
+        else:
+            st.info(answer)
+
         st.session_state.history.insert(0, {
             "Prompt": prompt, "Status": "HIT" if hit else "MISS",
             "Score": round(best_score, 3), "Provider": provider,
