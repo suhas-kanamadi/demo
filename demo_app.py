@@ -69,11 +69,12 @@ def call_groq_or_fallback(prompt: str, simulate_429: bool):
     if simulate_429:
         time.sleep(0.6)
         return (
-            f"[Fallback Provider] Concise answer for: '{prompt}'. "
-            "(Add a GROQ_API_KEY secret in Streamlit to use live Groq inference.)",
+            f"[Failover Activated — Simulated 429] Primary Groq provider was bypassed. "
+            f"Served fallback response for: '{prompt}'.",
             "fallback_mock",
             True,
         )
+
     if not api_key:
         time.sleep(0.6)
         return (
