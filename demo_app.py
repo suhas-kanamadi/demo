@@ -84,7 +84,7 @@ def call_groq_or_fallback(prompt: str, simulate_429: bool):
             json={
                 "model": model_id,
                 "messages": [{"role": "user", "content": prompt}],
-                "max_tokens": 120,
+                "max_tokens": 300,
             },
             timeout=15.0,
         )
