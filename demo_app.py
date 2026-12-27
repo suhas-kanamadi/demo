@@ -9,6 +9,11 @@ from sentence_transformers import SentenceTransformer
 st.set_page_config(page_title="LLM Gateway Live Demo", page_icon="⚡", layout="wide")
 st.title("⚡ LLM Gateway — Interactive Demo")
 st.caption("Semantic Caching (FAISS HNSW) · Token-Bucket Rate Limiting · Upstream Failover")
+st.markdown(
+    "ℹ️ *Lightweight interactive demo running the core cache, rate limiter, and failover logic. "
+    "See the [full v3 GitHub repo](https://github.com/suhas-kanamadi/llm-gateway) for Docker Compose, "
+    "Redpanda async telemetry, Redis Lua rate limiting, local Ollama fallback, Prometheus & Grafana.*"
+)
 
 @st.cache_resource
 def load_model():
