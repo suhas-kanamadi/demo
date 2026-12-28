@@ -1,8 +1,11 @@
 import os
+import re
 import time
+from typing import Set, Tuple
+
 import faiss
-import numpy as np
 import httpx
+import numpy as np
 import streamlit as st
 from sentence_transformers import SentenceTransformer
 
@@ -23,9 +26,79 @@ PREFERRED_MODELS = [
     "allam-2-7b",
 ]
 
+# Pairs of opposing action/intent terms that often share high embedding overlap
+POLARITY_PAIRS = [
+    (
+        {"enable", "enabled", "activate", "allow", "permit", "grant"},
+        {"disable", "disabled", "deactivate", "deny", "block", "revoke"},
+    ),
+    (
+        {"create", "add", "insert", "install", "attach", "mount"},
+        {"delete", "remove", "drop", "uninstall", "detach", "unmount"},
+    ),
+    (
+        {"start", "open", "begin", "launch", "run", "resume"},
+        {"stop", "close", "end", "kill", "terminate", "pause", "halt"},
+    ),
+    (
+        {"increase", "raise", "upgrade", "expand", "lock"},
+        {"decrease", "lower", "downgrade", "shrink", "unlock"},
+    ),
+    (
+        {"encrypt", "compress", "encode", "serialize", "show"},
+        {"decrypt", "decompress", "decode", "deserialize", "hide"},
+    ),
+    (
+        {"advantage", "advantages", "pro", "pros"},
+        {"disadvantage", "disadvantages", "con", "cons"},
+    ),
+]
+
+NEGATION_PATTERN = re.compile(
+    r"\b(not|n't|no|never|without|cannot|can't|dont|don't|doesnt|doesn't|wont|won't)\b"
+)
+TOKEN_PATTERN = re.compile(r"[a-z]+(?:'[a-z]+)?")
+
+
+def _extract_polarity(text: str) -> Tuple[Set[str], bool]:
+    """Returns (normalized_words, has_negation)."""
+    low = text.lower()
+    words = set(TOKEN_PATTERN.findall(low))
+    if "turn on" in low or "switch on" in low:
+        words.add("enable")
+    if "turn off" in low or "switch off" in low:
+        words.add("disable")
+    if "scale up" in low:
+        words.add("increase")
+    if "scale down" in low:
+        words.add("decrease")
+    has_negation = bool(NEGATION_PATTERN.search(low))
+    return words, has_negation
+
+
+def has_polarity_conflict(query: str, cached_prompt: str) -> bool:
+    """Returns True if query and cached_prompt express conflicting polarity or negation."""
+    q_words, q_neg = _extract_polarity(query)
+    c_words, c_neg = _extract_polarity(cached_prompt)
+
+    if q_neg != c_neg:
+        return True
+
+    for pos_set, neg_set in POLARITY_PAIRS:
+        q_pos, q_neg_term = bool(q_words & pos_set), bool(q_words & neg_set)
+        c_pos, c_neg_term = bool(c_words & pos_set), bool(c_words & neg_set)
+        if (q_pos and c_neg_term and not q_neg_term) or (
+            q_neg_term and c_pos and not q_pos
+        ):
+            return True
+
+    return False
+
+
 @st.cache_resource
 def load_model():
     return SentenceTransformer("all-MiniLM-L6-v2")
+
 
 model = load_model()
 
@@ -42,6 +115,7 @@ if "store" not in st.session_state:
 
 index = st.session_state.index
 
+
 def take_token(capacity=5.0, refill_per_sec=0.5):
     now = time.time()
     elapsed = now - st.session_state.last_refill
@@ -52,10 +126,12 @@ def take_token(capacity=5.0, refill_per_sec=0.5):
         return True
     return False
 
+
 def get_groq_api_key():
     if "GROQ_API_KEY" in st.secrets:
         return st.secrets["GROQ_API_KEY"]
     return os.getenv("GROQ_API_KEY")
+
 
 @st.cache_data(ttl=3600)
 def get_available_groq_model(api_key: str):
@@ -82,6 +158,7 @@ def get_available_groq_model(api_key: str):
     if not chat_models:
         return None, f"No chat models found in: {models}"
     return chat_models[0], None
+
 
 def call_groq_or_fallback(prompt: str, simulate_429: bool):
     api_key = get_groq_api_key()
@@ -122,6 +199,7 @@ def call_groq_or_fallback(prompt: str, simulate_429: bool):
     except Exception as e:
         return f"[Failover Mock] Groq error: {e}", "fallback_mock", True
 
+
 with st.sidebar:
     st.header("Gateway Controls")
     threshold = st.slider("Cosine Similarity Threshold", 0.50, 0.99, 0.85, 0.01)
@@ -147,6 +225,7 @@ if st.button("Send Request", type="primary") and prompt.strip():
         vec = np.asarray(model.encode([prompt], normalize_embeddings=True), dtype=np.float32)
 
         hit = False
+        polarity_blocked = False
         best_score = 0.0
         answer = ""
         provider = ""
@@ -157,9 +236,13 @@ if st.button("Send Request", type="primary") and prompt.strip():
             best_score = float(scores[0][0])
             best_id = int(indices[0][0])
             if best_id != -1 and best_score >= threshold and best_id in st.session_state.store:
-                answer = st.session_state.store[best_id]["response"]
-                provider = "faiss_cache"
-                hit = True
+                cached = st.session_state.store[best_id]
+                if has_polarity_conflict(prompt, cached["prompt"]):
+                    polarity_blocked = True
+                else:
+                    answer = cached["response"]
+                    provider = "faiss_cache"
+                    hit = True
 
         if not hit:
             answer, provider, failover = call_groq_or_fallback(prompt, simulate_429)
@@ -177,6 +260,12 @@ if st.button("Send Request", type="primary") and prompt.strip():
         c3.metric("Provider", provider)
         c4.metric("Latency", f"{latency_ms:.1f} ms")
 
+        if polarity_blocked:
+            st.warning(
+                f"Polarity guard triggered: similarity score ({best_score:.3f}) met threshold "
+                f"({threshold:.2f}), but opposing polarity/negation was detected. Forced cache MISS."
+            )
+
         if hit:
             st.success(answer)
         else:
@@ -185,6 +274,7 @@ if st.button("Send Request", type="primary") and prompt.strip():
         st.session_state.history.insert(0, {
             "Prompt": prompt, "Status": "HIT" if hit else "MISS",
             "Score": round(best_score, 3), "Provider": provider,
+            "Polarity Guard": polarity_blocked,
             "Failover": failover, "Latency (ms)": round(latency_ms, 1),
         })
 
