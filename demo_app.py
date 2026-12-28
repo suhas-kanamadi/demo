@@ -15,6 +15,14 @@ st.markdown(
     "Redpanda async telemetry, Redis Lua rate limiting, local Ollama fallback, Prometheus & Grafana.*"
 )
 
+PREFERRED_MODELS = [
+    "llama-3.1-8b-instant",
+    "llama-3.3-70b-versatile",
+    "openai/gpt-oss-20b",
+    "openai/gpt-oss-120b",
+    "allam-2-7b",
+]
+
 @st.cache_resource
 def load_model():
     return SentenceTransformer("all-MiniLM-L6-v2")
@@ -59,15 +67,21 @@ def get_available_groq_model(api_key: str):
     if r.status_code != 200:
         return None, f"HTTP {r.status_code}: {r.text[:200]}"
     models = [m["id"] for m in r.json().get("data", [])]
-    # Skip audio/whisper/guard models so we pick a chat model
+
+    for preferred in PREFERRED_MODELS:
+        if preferred in models:
+            return preferred, None
+
     chat_models = [
         m for m in models
-        if not any(skip in m.lower() for skip in ("whisper", "tts", "guard", "embed"))
+        if not any(
+            skip in m.lower()
+            for skip in ("whisper", "tts", "orpheus", "guard", "safeguard", "embed")
+        )
     ]
     if not chat_models:
         return None, f"No chat models found in: {models}"
     return chat_models[0], None
-    
 
 def call_groq_or_fallback(prompt: str, simulate_429: bool):
     api_key = get_groq_api_key()
@@ -149,10 +163,11 @@ if st.button("Send Request", type="primary") and prompt.strip():
 
         if not hit:
             answer, provider, failover = call_groq_or_fallback(prompt, simulate_429)
-            item_id = st.session_state.id_counter
-            st.session_state.id_counter += 1
-            index.add(vec)
-            st.session_state.store[item_id] = {"prompt": prompt, "response": answer}
+            if not failover:
+                item_id = st.session_state.id_counter
+                st.session_state.id_counter += 1
+                index.add(vec)
+                st.session_state.store[item_id] = {"prompt": prompt, "response": answer}
 
         latency_ms = (time.perf_counter() - t0) * 1000
 
